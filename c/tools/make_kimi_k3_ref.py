@@ -20,16 +20,20 @@ Parity is by construction, the same discipline as make_deepseek_v4_tiny.py:
   generator engineers wide margins, which this script VERIFIES per emitted
   position instead of assuming (--min-margin, refuse on violation).
 
-Requires: torch (CPU is fine), einops, numpy.  Network only if the vendor
-files are not already cached next to --vendor-dir.
+The reference run uses the packages in requirements-kimi-k3-ref.txt, the
+local vendor files and Hugging Face Hub's offline mode. To populate an empty
+vendor directory, pass --fetch-vendor once. That command verifies the pinned
+files and exits without importing them.
 """
 
 import argparse
 import hashlib
 import importlib
 import json
+import os
 import struct
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -83,24 +87,32 @@ def mxfp4_dequant(packed, scale):
             exponents[:, :, None]).reshape(rows, cols).astype(np.float32)
 
 
-def fetch_vendor(vendor_dir):
-    vendor_dir.mkdir(parents=True, exist_ok=True)
+def prepare_vendor(vendor_dir, *, fetch=False):
+    if fetch:
+        vendor_dir.mkdir(parents=True, exist_ok=True)
     for name, expected in VENDOR_FILES.items():
         path = vendor_dir / name
-        if not path.exists():
+        cached = path.is_file()
+        if cached:
+            contents = path.read_bytes()
+        elif fetch:
             url = f"https://huggingface.co/{VENDOR_REPO}/raw/main/{name}"
             print(f"[ref] downloading {url}", file=sys.stderr)
             with urllib.request.urlopen(url, timeout=60) as resp:
-                path.write_bytes(resp.read())
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                contents = resp.read()
+        else:
+            raise SystemExit(f"{path} is missing. Run with --fetch-vendor first.")
+        digest = hashlib.sha256(contents).hexdigest()
         if digest != expected:
             raise SystemExit(
                 f"{name}: sha256 {digest} does not match the pinned "
                 f"{expected}; the vendor file changed upstream. Review it, "
                 f"then update VENDOR_FILES deliberately.")
-    init = vendor_dir / "__init__.py"
-    if not init.exists():
-        init.write_text("")
+        if not cached:
+            with tempfile.TemporaryDirectory(dir=vendor_dir) as tmp:
+                staging = Path(tmp) / name
+                staging.write_bytes(contents)
+                staging.replace(path)
 
 
 def load_vendor(vendor_dir):
@@ -108,6 +120,9 @@ def load_vendor(vendor_dir):
     imports work regardless of the directory's (dotted) name."""
     import importlib.machinery
     import importlib.util
+    from unittest.mock import patch
+    from transformers.utils import generic
+    from transformers.utils.output_capturing import OutputRecorder
     pkg_name = "kimi_k3_vendor"
     spec = importlib.machinery.ModuleSpec(pkg_name, None, is_package=True)
     package = importlib.util.module_from_spec(spec)
@@ -123,9 +138,27 @@ def load_vendor(vendor_dir):
         return module
 
     load("configuration_kimi_k3")
-    module = load("modeling_kimi_linear")
+    # The pinned vendor file imports this class by its Transformers 4.x path.
+    # Bind the current class during that import, then restore the library namespace.
+    with patch.object(generic, "OutputRecorder", OutputRecorder, create=True):
+        module = load("modeling_kimi_linear")
+    module.create_causal_mask = cache_free_causal_mask
     patch_kda_cpu(module)
     return module
+
+
+def cache_free_causal_mask(*, config, input_embeds, attention_mask, cache_position,
+                           past_key_values, position_ids):
+    """Translate the vendor call to the Transformers 5.x mask interface."""
+    import torch
+    from transformers.masking_utils import create_causal_mask
+
+    expected = torch.arange(input_embeds.shape[1], device=cache_position.device)
+    if past_key_values is not None or not torch.equal(cache_position, expected):
+        raise ValueError("the reference oracle requires a cache-free sequence starting at zero")
+    return create_causal_mask(config=config, inputs_embeds=input_embeds,
+                              attention_mask=attention_mask, past_key_values=None,
+                              position_ids=position_ids)
 
 
 def patch_kda_cpu(module):
@@ -219,8 +252,7 @@ def build_model(module, config_dict):
     config_cls = module.KimiLinearConfig
     config = config_cls(**dict(config_dict, attn_implementation="eager",
                                use_cache=False))
-    # transformers 4.56 resolves the attention backend from the private
-    # attribute; the constructor kwarg alone is not authoritative there.
+    # Both the vendor model and the library consult this configuration attribute.
     config._attn_implementation = "eager"
     torch.manual_seed(0)  # init values are all overwritten by the load below
     model = module.KimiLinearForCausalLM(config)
@@ -301,6 +333,8 @@ def main():
     parser.add_argument("--vendor-dir", default=None,
                         help="dir with the pinned vendor .py files "
                              "(default: <fixture>/.vendor_kimi_k3)")
+    parser.add_argument("--fetch-vendor", action="store_true",
+                        help="download missing pinned vendor files, verify them and exit")
     parser.add_argument("--output", default=None,
                         help="default: <fixture>/ref.json")
     parser.add_argument("--min-margin", type=float, default=0.05)
@@ -311,10 +345,14 @@ def main():
                   else fixture / ".vendor_kimi_k3")
     output = Path(args.output) if args.output else fixture / "ref.json"
 
+    prepare_vendor(vendor_dir, fetch=args.fetch_vendor)
+    if args.fetch_vendor:
+        return 0
+    # Hub reads this setting at import time. The vendor module imports Transformers.
+    os.environ["HF_HUB_OFFLINE"] = "1"
     config_dict = json.loads((fixture / "config.json").read_text())
     tensors = read_safetensors(fixture / "model.safetensors")
 
-    fetch_vendor(vendor_dir)
     module = load_vendor(vendor_dir)
     model = build_model(module, config_dict)
     state = to_state_dict(tensors, config_dict)
