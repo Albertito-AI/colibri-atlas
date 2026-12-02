@@ -2,6 +2,8 @@
 # modeling code (tools/make_kimi_k3_ref.py). CI never needs these.
 # transformers is pinned to the version the vendor code targets
 # (OutputRecorder and friends moved in 5.x).
+# Run make_kimi_k3_ref.py --fetch-vendor to prepare the two pinned files.
+# Run it again without that flag to regenerate the reference from the local cache.
 torch
 transformers==4.56.2
 einops
