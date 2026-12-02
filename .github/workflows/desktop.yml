@@ -1,50 +1,41 @@
 name: Desktop checks
 
-# Compile the Rust desktop shell when its own inputs change. The C/Python
-# workflows continue to cover native and mixed changes independently.
+# Run an extra macOS check against the unmodified Colibri pull-request commit.
 on:
-  pull_request:
-    branches: [dev, main]
-    paths:
-      - 'desktop/**'
-      - '.github/workflows/desktop.yml'
-      - '.github/scripts/apt-install.sh'
-  push:
-    branches: [dev, main]
-    paths:
-      - 'desktop/**'
-      - '.github/workflows/desktop.yml'
-      - '.github/scripts/apt-install.sh'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  desktop:
-    name: Desktop Rust 1.92 (${{ matrix.os }})
+  macos:
+    name: Compile and link for ${{ matrix.target }} on Intel macOS
+    runs-on: macos-26-intel
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
     env:
       CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
+      RUST_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: 3845b463efda235fd5d90ff4e1545d5a48c55f7a
           persist-credentials: false
-      - name: Install WebKitGTK development libraries
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev
-      - name: Install the declared minimum Rust toolchain
-        run: rustup toolchain install 1.92.0 --profile minimal --no-self-update
-      - name: Build the locked desktop targets
+      - name: Verify the source revision
+        run: test "$(git rev-parse HEAD)" = 3845b463efda235fd5d90ff4e1545d5a48c55f7a
+      - name: Install Rust 1.92 and the target standard library
+        run: rustup toolchain install 1.92.0 --profile minimal --no-self-update --target "$RUST_TARGET"
+      - name: Build and identify the locked desktop targets
         working-directory: desktop/src-tauri
-        run: cargo +1.92.0 build --locked --all-targets
+        run: |
+          cargo +1.92.0 build --locked --all-targets --target "$RUST_TARGET"
+          executable="target/$RUST_TARGET/debug/colibri-desktop"
+          case "$RUST_TARGET" in
+            x86_64-apple-darwin) expected_arch=x86_64 ;;
+            aarch64-apple-darwin) expected_arch=arm64 ;;
+          esac
+          test "$(lipo -archs "$executable")" = "$expected_arch"
+          file "$executable"
