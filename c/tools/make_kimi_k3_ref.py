@@ -20,9 +20,10 @@ Parity is by construction, the same discipline as make_deepseek_v4_tiny.py:
   generator engineers wide margins, which this script VERIFIES per emitted
   position instead of assuming (--min-margin, refuse on violation).
 
-The reference run needs torch, einops and numpy. It uses the local vendor files and puts Hugging Face Hub in
-offline mode. To populate an empty vendor directory, pass --fetch-vendor
-once. That command verifies the pinned files and exits without importing them.
+The reference run uses the packages in requirements-kimi-k3-ref.txt, the
+local vendor files and Hugging Face Hub's offline mode. To populate an empty
+vendor directory, pass --fetch-vendor once. That command verifies the pinned
+files and exits without importing them.
 """
 
 import argparse
@@ -119,6 +120,9 @@ def load_vendor(vendor_dir):
     imports work regardless of the directory's (dotted) name."""
     import importlib.machinery
     import importlib.util
+    from unittest.mock import patch
+    from transformers.utils import generic
+    from transformers.utils.output_capturing import OutputRecorder
     pkg_name = "kimi_k3_vendor"
     spec = importlib.machinery.ModuleSpec(pkg_name, None, is_package=True)
     package = importlib.util.module_from_spec(spec)
@@ -134,9 +138,27 @@ def load_vendor(vendor_dir):
         return module
 
     load("configuration_kimi_k3")
-    module = load("modeling_kimi_linear")
+    # The pinned vendor file imports this class by its Transformers 4.x path.
+    # Bind the current class during that import, then restore the library namespace.
+    with patch.object(generic, "OutputRecorder", OutputRecorder, create=True):
+        module = load("modeling_kimi_linear")
+    module.create_causal_mask = cache_free_causal_mask
     patch_kda_cpu(module)
     return module
+
+
+def cache_free_causal_mask(*, config, input_embeds, attention_mask, cache_position,
+                           past_key_values, position_ids):
+    """Translate the vendor call to the Transformers 5.x mask interface."""
+    import torch
+    from transformers.masking_utils import create_causal_mask
+
+    expected = torch.arange(input_embeds.shape[1], device=cache_position.device)
+    if past_key_values is not None or not torch.equal(cache_position, expected):
+        raise ValueError("the reference oracle requires a cache-free sequence starting at zero")
+    return create_causal_mask(config=config, inputs_embeds=input_embeds,
+                              attention_mask=attention_mask, past_key_values=None,
+                              position_ids=position_ids)
 
 
 def patch_kda_cpu(module):
@@ -230,8 +252,7 @@ def build_model(module, config_dict):
     config_cls = module.KimiLinearConfig
     config = config_cls(**dict(config_dict, attn_implementation="eager",
                                use_cache=False))
-    # transformers 4.56 resolves the attention backend from the private
-    # attribute; the constructor kwarg alone is not authoritative there.
+    # Both the vendor model and the library consult this configuration attribute.
     config._attn_implementation = "eager"
     torch.manual_seed(0)  # init values are all overwritten by the load below
     model = module.KimiLinearForCausalLM(config)
