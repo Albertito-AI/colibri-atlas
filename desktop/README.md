@@ -61,6 +61,8 @@ it needs (part of Windows 10 and 11); Linux needs WebKitGTK 4.1
 
 ## Build
 
+Building the desktop app requires Rust 1.88 or later.
+
 ```sh
 cd desktop/src-tauri
 cargo build --release
