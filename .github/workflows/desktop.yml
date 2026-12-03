@@ -26,8 +26,12 @@ concurrency:
 
 jobs:
   desktop:
-    name: Desktop Rust 1.88 (Linux)
-    runs-on: ubuntu-24.04
+    name: Desktop Rust 1.92 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       CARGO_BUILD_JOBS: '2'
@@ -37,9 +41,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install WebKitGTK development libraries
+        if: runner.os == 'Linux'
         run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev
       - name: Install the declared minimum Rust toolchain
-        run: rustup toolchain install 1.88.0 --profile minimal --no-self-update
+        run: rustup toolchain install 1.92.0 --profile minimal --no-self-update
       - name: Build the locked desktop targets
         working-directory: desktop/src-tauri
-        run: cargo +1.88.0 build --locked --all-targets
+        run: cargo +1.92.0 build --locked --all-targets
