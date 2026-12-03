@@ -1,50 +1,70 @@
-name: Desktop checks
+name: Colibri native Apple Silicon verification
 
-# Compile the Rust desktop shell when its own inputs change. The C/Python
-# workflows continue to cover native and mixed changes independently.
 on:
-  pull_request:
-    branches: [dev, main]
-    paths:
-      - 'desktop/**'
-      - '.github/workflows/desktop.yml'
-      - '.github/scripts/apt-install.sh'
   push:
-    branches: [dev, main]
-    paths:
-      - 'desktop/**'
-      - '.github/workflows/desktop.yml'
-      - '.github/scripts/apt-install.sh'
+    branches: [verification/colibri-e52f27b-native-mac]
+    paths: [.github/workflows/desktop.yml]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  desktop:
-    name: Desktop Rust 1.92 (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  native-mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: '2'
-      CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - name: Install WebKitGTK development libraries
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/apt-install.sh libwebkit2gtk-4.1-dev
-      - name: Install the declared minimum Rust toolchain
-        run: rustup toolchain install 1.92.0 --profile minimal --no-self-update
-      - name: Build the locked desktop targets
+          ref: e52f27b5e2ce81539595ae5116e6a10346f1b053
+      - name: Verify source and native Apple Silicon host
+        run: |
+          test "$(git rev-parse HEAD)" = e52f27b5e2ce81539595ae5116e6a10346f1b053
+          test "$(uname -m)" = arm64
+          sw_vers
+          uname -m
+      - name: Compile and link the locked desktop application
         working-directory: desktop/src-tauri
-        run: cargo +1.92.0 build --locked --all-targets
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal --no-self-update
+          cargo +1.92.0 build --locked --all-targets
+          test "$(lipo -archs target/debug/colibri-desktop)" = arm64
+          file target/debug/colibri-desktop
+      - name: Launch the app and verify its native window
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/check-colibri-window.swift" <<'SWIFT'
+          import CoreGraphics
+          import Darwin
+          import Foundation
+
+          guard CommandLine.arguments.count == 2,
+                let appPID = Int32(CommandLine.arguments[1]) else { exit(2) }
+          for _ in 0..<60 {
+              guard kill(appPID, 0) == 0 else { exit(3) }
+              let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+              let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+              for window in windows {
+                  guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == appPID,
+                        (window[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                        let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                        let width = (bounds["Width"] as? NSNumber)?.doubleValue,
+                        let height = (bounds["Height"] as? NSNumber)?.doubleValue,
+                        width >= 860, height >= 600 else { continue }
+                  print("Colibri opened a native window: \(Int(width)) by \(Int(height)) points.")
+                  exit(0)
+              }
+              Thread.sleep(forTimeInterval: 1)
+          }
+          fputs("Colibri's on-screen window was not observed.\n", stderr)
+          exit(4)
+          SWIFT
+          xcrun swiftc "$RUNNER_TEMP/check-colibri-window.swift" -o "$RUNNER_TEMP/check-colibri-window"
+          # The explicit loopback backend keeps this launch independent of any model.
+          desktop/src-tauri/target/debug/colibri-desktop --backend http://127.0.0.1:9 > "$RUNNER_TEMP/colibri-window.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+          "$RUNNER_TEMP/check-colibri-window" "$app_pid"
