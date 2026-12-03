@@ -19,6 +19,7 @@ LISTEN socket's Send-Q) and its overflow counter. Elsewhere only the attribute
 is checked.
 """
 
+import os
 import shutil
 import socket
 import subprocess
@@ -28,6 +29,7 @@ import time
 import unittest
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 from openai_server import APIServer
 
@@ -57,19 +59,42 @@ def _listen_overflows():
 
 def _kernel_backlog(port):
     """The accept queue the kernel gave the listener on `port`: ss prints it as
-    the LISTEN socket's Send-Q. None when ss is not there to ask."""
+    the LISTEN socket's Send-Q. None when the diagnostic is unavailable."""
     ss = shutil.which("ss")
     if not ss:
         return None
     try:
-        listing = subprocess.run([ss, "-ltn", f"sport = :{port}"],
-                                 capture_output=True, text=True, check=True).stdout
+        result = subprocess.run([ss, "-ltn", f"sport = :{port}"],
+                                capture_output=True, text=True, check=True,
+                                env={**os.environ, "LC_ALL": "C"})
     except subprocess.CalledProcessError:
         return None
+    # Without netlink, ss can exit successfully and show zero from its
+    # /proc fallback. That fallback does not report the listen capacity.
+    if "Cannot open netlink socket" in result.stderr:
+        return None
+    listing = result.stdout
     rows = [line.split() for line in listing.splitlines() if line.startswith("LISTEN")]
     if len(rows) != 1:
         raise AssertionError(listing)
     return int(rows[0][2])
+
+
+class BacklogMeasurementTest(unittest.TestCase):
+    def test_netlink_denial_is_not_a_measured_zero(self):
+        with patch("shutil.which", return_value="ss"), patch("subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(
+                [], 0, "LISTEN 0 0 127.0.0.1:2345 0.0.0.0:*",
+                "Cannot open netlink socket: Operation not permitted")
+            self.assertIsNone(_kernel_backlog(2345))
+
+    def test_available_diagnostic_preserves_zero_and_nonzero_measurements(self):
+        with patch("shutil.which", return_value="ss"), patch("subprocess.run") as run:
+            for capacity in (0, 128):
+                with self.subTest(capacity=capacity):
+                    run.return_value = subprocess.CompletedProcess(
+                        [], 0, f"LISTEN 0 {capacity} 127.0.0.1:2345 0.0.0.0:*", "")
+                    self.assertEqual(_kernel_backlog(2345), capacity)
 
 
 def _burst(port, n):
