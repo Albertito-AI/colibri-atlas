@@ -4,12 +4,15 @@
  * COLI_VK_PIPELINE_CACHE=0 keeps no file. The backend is included to see its cache table. */
 #include "../backend_vulkan.c"
 #include <assert.h>
+#include <errno.h>
 
 static long file_len(const char *p) {
     FILE *f = fopen(p, "rb");
     if (!f) return -1;
     long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    int error = errno;
     fclose(f);
+    errno = error;
     return n;
 }
 static void header(const char *p, uint32_t h[4]) {
@@ -52,10 +55,14 @@ int main(int argc, char **argv) {
     assert(!start(spv, path, sizeof path, &pp));
     assert(!strncmp(path, sub, strlen(sub)) && strstr(path, ".bin"));
     long n = file_len(path);
+    int cache_errno = errno;
     uint32_t h[4];
+    if (n < 32)
+        fprintf(stderr, "test_vk_pcache: first cache has %ld bytes (file error: %s, vendor=%04x, device=%04x, driver=%08x): %s\n",
+                n, n < 0 ? strerror(cache_errno) : "none", pp.vendorID, pp.deviceID, pp.driverVersion, path);
     assert(n >= 32);
     header(path, h);
-    assert(h[0] >= 32 && h[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && h[2] == pp.vendorID && h[3] == pp.deviceID);
+    assert(h[0] == 32 && h[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && h[2] == pp.vendorID && h[3] == pp.deviceID);
     /* the next start reads it */
     assert(start(spv, path, sizeof path, &pp));
 
