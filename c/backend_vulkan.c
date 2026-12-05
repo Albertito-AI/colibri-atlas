@@ -123,7 +123,10 @@ static int vk_integrated(VkPhysicalDevice phys) {
 #define PC_MAXDEV 4
 #define PC_SLOW_MS 1000.0
 #define PC_MAX_BYTES ((size_t)1 << 30)
-static struct { VkDevice dev; VkPipelineCache pc; int dirty, had; char path[1024]; } g_pc[PC_MAXDEV];
+static struct {
+    VkDevice dev; VkPipelineCache pc; int dirty, had; char path[1024];
+    VkPipelineCacheHeaderVersionOne identity;   /* expected device/driver, never written as cache data */
+} g_pc[PC_MAXDEV];
 static pthread_mutex_t g_pc_mx = PTHREAD_MUTEX_INITIALIZER;
 static int pc_mkdir(const char *p) {
 #ifdef _WIN32
@@ -154,13 +157,34 @@ static int pc_find(VkDevice dev) {
     for (int i = 0; dev && i < PC_MAXDEV; i++) if (g_pc[i].dev == dev) return i;
     return -1;
 }
+static int pc_header_valid(const void *data, size_t n, const VkPipelineCacheHeaderVersionOne *identity) {
+    if (n < 32) return 0;
+    uint32_t h[4]; memcpy(h, data, sizeof h);
+    return h[0] == 32 && h[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+        h[2] == identity->vendorID && h[3] == identity->deviceID &&
+        !memcmp((const uint8_t *)data + 16, identity->pipelineCacheUUID, VK_UUID_SIZE);
+}
 static void pc_save(int i) {
     pthread_mutex_lock(&g_pc_mx);
-    size_t n = 0;
+    size_t capacity = 0, n = 0;
     void *data = NULL;
-    if (g_pc[i].pc && g_pc[i].path[0] && vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, NULL) == VK_SUCCESS &&
-        n >= 32 && n <= PC_MAX_BYTES && (data = malloc(n)) &&
-        vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data) == VK_SUCCESS) {
+    VkResult result = VK_SUCCESS;
+    const char *error = NULL;
+    if (!g_pc[i].pc || !g_pc[i].path[0]) goto done;
+    result = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &capacity, NULL);
+    if (result != VK_SUCCESS) { error = "size query failed"; goto rejected; }
+    if (capacity < 32 || capacity > PC_MAX_BYTES) { error = "invalid queried size"; goto rejected; }
+    data = malloc(capacity);
+    if (!data) { error = "allocation failed"; goto rejected; }
+    n = capacity;
+    result = vkGetPipelineCacheData(g_pc[i].dev, g_pc[i].pc, &n, data);
+    if (result != VK_SUCCESS) { error = "data query failed"; goto rejected; }
+    /* The second call reports actual bytes, not the queried maximum. Mesa 26.2.4
+     * Lavapipe returned 20 after writing a 32-byte header. Reject bad lengths and
+     * headers before touching the old file; never pad or invent driver bytes. */
+    if (n < 32 || n > capacity) { error = "invalid returned size"; goto rejected; }
+    if (!pc_header_valid(data, n, &g_pc[i].identity)) { error = "invalid returned header"; goto rejected; }
+    {
         char tmp[1100];
 #ifdef _WIN32
         snprintf(tmp, sizeof tmp, "%s.%lu.tmp", g_pc[i].path, (unsigned long)GetCurrentProcessId());
@@ -178,6 +202,11 @@ static void pc_save(int i) {
         if (!ok) { remove(tmp); fprintf(stderr, "[VK] pipeline cache: cannot write %s\n", g_pc[i].path); }
         else g_pc[i].dirty = 0;
     }
+    goto done;
+rejected:
+    fprintf(stderr, "[VK] pipeline cache: %s (VkResult=%d, queried=%zu, returned=%zu, dirty=%d): %s\n",
+            error, result, capacity, n, g_pc[i].dirty, g_pc[i].path);
+done:
     free(data);
     pthread_mutex_unlock(&g_pc_mx);
 }
@@ -188,6 +217,9 @@ static void pc_open(VkPhysicalDevice phys, VkDevice dev) {
     while (i < PC_MAXDEV && g_pc[i].dev) i++;
     if (i == PC_MAXDEV) return;
     VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(phys, &pp);
+    VkPipelineCacheHeaderVersionOne identity = {.headerSize = 32,
+        .headerVersion = VK_PIPELINE_CACHE_HEADER_VERSION_ONE, .vendorID = pp.vendorID, .deviceID = pp.deviceID};
+    memcpy(identity.pipelineCacheUUID, pp.pipelineCacheUUID, VK_UUID_SIZE);
     char dir[1024], path[1024] = "";
     if (pc_dir(dir, sizeof dir)) {
         int k = snprintf(path, sizeof path, "%s/vk-%04x-%04x-%08x-", dir, pp.vendorID, pp.deviceID, pp.driverVersion);
@@ -207,11 +239,7 @@ static void pc_open(VkPhysicalDevice phys, VkDevice dev) {
     }
     /* VkPipelineCacheHeaderVersionOne: the header's length, its version, the vendor, the
      * device and the driver's UUID; data that is not this device's never reaches the driver */
-    if (n) {
-        uint32_t h[4]; memcpy(h, data, sizeof h);
-        if (h[0] < 32 || h[0] > n || h[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || h[2] != pp.vendorID ||
-            h[3] != pp.deviceID || memcmp((const uint8_t *)data + 16, pp.pipelineCacheUUID, VK_UUID_SIZE)) n = 0;
-    }
+    if (n && !pc_header_valid(data, n, &identity)) n = 0;
     VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = n,
                                     .pInitialData = n ? data : NULL};
     VkPipelineCache pc = VK_NULL_HANDLE;
@@ -222,6 +250,7 @@ static void pc_open(VkPhysicalDevice phys, VkDevice dev) {
     free(data);
     if (!pc) return;
     g_pc[i].dev = dev; g_pc[i].pc = pc; g_pc[i].dirty = 0; g_pc[i].had = n > 0;
+    g_pc[i].identity = identity;
     snprintf(g_pc[i].path, sizeof g_pc[i].path, "%s", path);
     if (path[0]) fprintf(stderr, "[VK] pipeline cache: %s (%s)\n", path, n ? "read" : "new");
 }
