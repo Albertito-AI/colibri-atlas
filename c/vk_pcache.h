@@ -6,7 +6,8 @@
  * about 20 minutes for each chain_moe.spv pipeline on a Radeon RX 580, at every start
  * (#2777). The file is one per device and driver (vendor, device, driver version and
  * the driver's cache UUID in its name), and its header is checked against the device
- * before the driver sees it.
+ * before the driver sees it. Driver results are checked again before a save;
+ * a failed query, short result or mismatched header leaves the previous file intact.
  *
  * COLI_VK_PIPELINE_CACHE: unset, the files go to %LOCALAPPDATA%\colibri\vk-pipelines on
  * Windows and $XDG_CACHE_HOME/colibri/vk-pipelines (~/.cache) elsewhere; a directory

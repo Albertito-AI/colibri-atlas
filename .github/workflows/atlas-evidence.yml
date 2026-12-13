@@ -2,13 +2,17 @@ name: Atlas Evidence Replay
 
 on:
   push:
-    paths: ['examples/atlas_evidence/**', '.github/workflows/atlas-evidence.yml']
+    paths: ['examples/atlas_evidence/**', 'c/**/*.py', '.github/workflows/atlas-evidence.yml']
   pull_request:
-    paths: ['examples/atlas_evidence/**', '.github/workflows/atlas-evidence.yml']
+    paths: ['examples/atlas_evidence/**', 'c/**/*.py', '.github/workflows/atlas-evidence.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: atlas-evidence-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   evidence:
