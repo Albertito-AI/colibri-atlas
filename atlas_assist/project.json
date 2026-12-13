@@ -1,0 +1,10 @@
+{
+  "project": "colibri-atlas",
+  "sources": [
+    "README.md",
+    "docs/AI_SETUP.md",
+    "docs/MCP_SERVER.md",
+    "docs/FORMATS.md"
+  ],
+  "sample_query": "evidence replay"
+}
