@@ -1,12 +1,17 @@
 """CLI process tests: offline demo, explicit sources and failed checks."""
+import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from examples.atlas_evidence.core import digest
+from examples.atlas_evidence.__main__ import main
+from examples.atlas_evidence.core import MAX_RECORD_BYTES, validate_capture
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -14,6 +19,58 @@ ROOT = Path(__file__).resolve().parents[3]
 class CLITests(unittest.TestCase):
     def run_cli(self, *args):
         return subprocess.run([sys.executable, "-m", "examples.atlas_evidence", *map(str, args)], cwd=ROOT, capture_output=True, text=True)
+
+    def test_capture_preflight_and_final_size_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            sources = base / "sources.json"
+            output = base / "capture.json"
+            args = ["capture", "--model", "local", "--sources", str(sources),
+                    "--engine-revision", "a1", "--out", str(output), "--model-revision"]
+            small = [{"id": "policy", "text": "Example"}]
+            large = [{"id": name, "text": "é" * 131072} for name in ("one", "two")]
+            for data, revision, response, calls, reason in (
+                (large, "v1", {}, 0, "1 MiB"),
+                (small, " ", {}, 0, "model_revision"),
+                (small, "v1", {"text": "a" * (MAX_RECORD_BYTES - 100)}, 1, "1 MiB"),
+            ):
+                with self.subTest(reason=reason, calls=calls):
+                    sources.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    with patch("examples.atlas_evidence.client.generate", return_value=response) as send, \
+                            patch("sys.stderr", new_callable=io.StringIO) as errors:
+                        self.assertEqual(main([*args, revision]), 2)
+                    self.assertIn(reason, errors.getvalue())
+                    self.assertEqual(send.call_count, calls)
+                    self.assertFalse(output.exists())
+            sources.write_text(json.dumps(small), encoding="utf-8")
+            with patch("examples.atlas_evidence.client.generate", return_value={"choices": []}) as send, \
+                    patch("sys.stdout"):
+                self.assertEqual(main([*args, "v1"]), 0)
+            send.assert_called_once()
+            saved = validate_capture(json.loads(output.read_text(encoding="utf-8")))
+            self.assertEqual(saved["response"], {"choices": []})
+            self.assertEqual(saved["mode"], "live")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+    def test_plaintext_outputs_are_private_and_dangling_links_block_inference(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            demo = base / "demo"
+            optional = ["--with-reweave"] if importlib.util.find_spec("reweave") else []
+            run = self.run_cli("demo", "--out", demo, *optional)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            for path in demo.rglob("*"):
+                if path.is_file():
+                    self.assertEqual(path.stat().st_mode & 0o077, 0, path)
+            output = base / "capture.json"
+            output.symlink_to(base / "missing")
+            with patch("examples.atlas_evidence.client.generate") as send, patch("sys.stderr"):
+                status = main(["capture", "--model", "local", "--sources", str(demo / "sources.json"),
+                               "--model-revision", "v1", "--engine-revision", "a1", "--out", str(output)])
+            self.assertEqual(status, 2)
+            send.assert_not_called()
+            self.assertTrue(output.is_symlink())
+            self.assertFalse(output.exists())
 
     def test_offline_demo_and_nonzero_drift(self):
         with tempfile.TemporaryDirectory() as temporary:

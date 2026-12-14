@@ -24,11 +24,16 @@ def _read(path):
     return strict_json(data.decode("utf-8"))
 
 
-def _write(path, value):
-    """Refuse existing output so a new run cannot silently replace evidence."""
+def _new_output(path):
+    """Keep plaintext evidence owner-only on POSIX, including during creation."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("x", encoding="utf-8") as handle:
+    return open(target, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
+def _write(path, value):
+    """Refuse existing output so a new run cannot silently replace evidence."""
+    with _new_output(path) as handle:
         if type(value) is dict and value.get("schema") == "atlas.evidence.capture.v1":
             handle.write(canonical(value).decode("utf-8"))
         else:
@@ -104,15 +109,16 @@ def demo(out, with_reweave=False):
     _write(directory / "capture.json", capture)
     _write(directory / "report.json", valid)
     from .render import render_html
-    (directory / "review.html").write_text(render_html(capture), encoding="utf-8")
+    with _new_output(directory / "review.html") as handle:
+        handle.write(render_html(capture))
     _write(directory / "fabricated-quote-report.json", invalid_quote)
     _write(directory / "source-drift-report.json", drift)
     _write(directory / "changed-policy-report.json", policy)
     _write(directory / "changed-sources.json", changed_sources)
     _write(directory / "source-watch.json", source_watch_manifest(capture, valid))
     source_path = directory / "sources/policy.txt"
-    source_path.parent.mkdir()
-    source_path.write_text(capture["sources"][0]["text"], encoding="utf-8")
+    with _new_output(source_path) as handle:
+        handle.write(capture["sources"][0]["text"])
     if with_reweave:
         from .replay import run_review
         store = directory / "reviews.sqlite3"
@@ -168,7 +174,7 @@ def main(argv=None):
     try:
         if args.command == "demo":
             return demo(args.out, args.with_reweave)
-        if Path(args.out).exists():
+        if os.path.lexists(args.out):
             raise ValueError("Output already exists; choose a new path to preserve earlier evidence")
         if args.command == "snapshot":
             with Path(args.file).open("rb") as handle:
@@ -184,8 +190,14 @@ def main(argv=None):
             sources = _sources(args.sources)
             validate_sources(sources)
             request = build_request(sources, args.model, max_tokens=args.max_tokens)
+            revisions = dict(mode="live", model_revision=args.model_revision,
+                             engine_revision=args.engine_revision)
+            # Sources occur twice, in the snapshot and in the prompt. Validate
+            # the smallest possible record before spending a model request.
+            # The actual response must still fit in the completed capture.
+            build_capture(sources, request, {}, **revisions)
             response = generate(request, endpoint=args.endpoint, api_key=os.environ.get(args.api_key_env), timeout=args.timeout)
-            capture = build_capture(sources, request, response, mode="live", model_revision=args.model_revision, engine_revision=args.engine_revision)
+            capture = build_capture(sources, request, response, **revisions)
             _write(args.out, capture)
             print(f"Captured local response to {args.out}; run check before using candidate evidence.")
             return 0
@@ -194,9 +206,7 @@ def main(argv=None):
         if args.command == "render":
             from .render import render_html
             html = render_html(capture, current_sources=current_sources, min_quote_chars=args.min_quote_chars)
-            target = Path(args.out)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("x", encoding="utf-8") as handle:
+            with _new_output(args.out) as handle:
                 handle.write(html)
             return 0 if assess(capture, current_sources, args.min_quote_chars)["passed"] else 1
         if args.command == "replay":
@@ -223,4 +233,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Also cover new SQLite stores and sidecars created by the replay engine.
+    # Only a standalone CLI process may change the process-wide creation mask.
+    if os.name == "posix":
+        previous = os.umask(0o077)
+        os.umask(previous | 0o077)
     raise SystemExit(main())
