@@ -173,6 +173,22 @@ def servers():
     return found
 
 
+class SdkDependencyPins(unittest.TestCase):
+    def test_fixture_keeps_patched_http_and_validation_pairs(self):
+        requirements = (HERE / "tools" / "requirements-jev-sdk.txt").read_text(encoding="utf-8")
+        pins = {}
+        for line in requirements.splitlines():
+            name, exact, version = line.partition("#")[0].strip().partition("==")
+            if exact and name in ("httpx2", "httpcore2", "pydantic", "pydantic_core"):
+                self.assertNotIn(name, pins)
+                self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+                pins[name] = tuple(map(int, version.split(".")))
+        self.assertGreaterEqual(pins["httpx2"], (2, 18, 0))
+        self.assertEqual(pins["httpcore2"], pins["httpx2"])
+        self.assertGreaterEqual(pins["pydantic"], (2, 14, 2))
+        self.assertGreaterEqual(pins["pydantic_core"], (2, 50, 5))
+
+
 class _ServedTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
