@@ -1,11 +1,12 @@
 # TypeSafe's Python SDK and what it pulls in, pinned, for tests/test_jev_sdk.py
 # (make jev-sdk-check). numpy builds the tiny fixtures the test serves, and Pillow
 # the MiMo fixture's test picture (make mimo-tiny-generate passes --vision).
+# This optional fixture requires Python 3.11+ for the HTTP client pair.
 typesafe_sdk==0.7.2
-httpx2==2.13.1
-httpcore2==2.13.1
-pydantic==2.13.5
-pydantic_core==2.46.5
+httpx2==2.18.1
+httpcore2==2.18.1
+pydantic==2.14.4
+pydantic_core==2.50.5
 tenacity==9.1.4
 typing_extensions==4.16.0
 typing-inspection==0.4.4
